@@ -1,0 +1,27 @@
+// LLM Generated Code Starts
+#ifndef EXECUTOR_H
+#define EXECUTOR_H
+
+#define MAX_ARGS 128
+
+typedef struct {
+    char *args[MAX_ARGS];
+    char **input_files;
+    int num_input_files;
+    char **output_files;
+    int num_output_files;
+    int append_mode;
+} Command;
+
+/**
+ * @brief Executes a pipeline of one or more commands.
+ *
+ * @param commands An array of Command structs representing the pipeline.
+ * @param num_commands The number of commands in the pipeline.
+ * @param background A flag indicating whether to run the pipeline in the background.
+ * @param full_cmd_str The original full command string for job control.
+ */
+void execute_pipeline(Command *commands, int num_commands, int background, char *full_cmd_str);
+
+#endif // EXECUTOR_H
+// LLM Generated Code Ends
