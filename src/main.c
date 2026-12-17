@@ -1,4 +1,3 @@
-// LLM Generated Code Starts
 #include "prompt.h"
 #include "parser.h"
 #include "intrinsics.h"
@@ -10,24 +9,130 @@
 #include <string.h>
 #include <unistd.h>
 #include <signal.h>
+#include <errno.h>
 #include <fcntl.h>
 
-extern pid_t fg_pgid;
-char *fg_cmd = NULL;
-
-void sigint_handler(int signo) {
-    if (fg_pgid > 0) {
-        kill(-fg_pgid, SIGINT);
-    }
+static void forward_signal(int signo) {
+    int saved_errno = errno;
+    if (fg_pgid > 0) kill(-fg_pgid, signo);
+    errno = saved_errno;
 }
 
-void sigtstp_handler(int signo) {
-    if (fg_pgid > 0) {
-        kill(-fg_pgid, SIGTSTP);
-    }
+static int restore_fd(int backup, int target) {
+    if (backup < 0) return 0;
+    int result;
+    do { result = dup2(backup, target); } while (result < 0 && errno == EINTR);
+    close(backup);
+    return result;
 }
 
-void process_command_group(char *group, int background);
+static int run_builtin(Command *cmd, int argc) {
+    const char *name = cmd->args[0];
+    if (strcmp(name, "hop") && strcmp(name, "fg") && strcmp(name, "bg") &&
+        strcmp(name, "ping") && strcmp(name, "log") && strcmp(name, "reveal") &&
+        strcmp(name, "activities")) return 0;
+
+    int input = -1, output = -1;
+    if (cmd->num_output_files && fflush(stdout) == EOF) {
+        perror("flush before redirection");
+        clearerr(stdout);
+        return 1;
+    }
+    if (cmd->num_input_files &&
+        (input = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3)) < 0) goto backup_error;
+    if (cmd->num_output_files &&
+        (output = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3)) < 0) goto backup_error;
+
+    if (apply_redirections(cmd, 0) == 0) {
+        if (!strcmp(name, "hop")) handle_hop(cmd->args);
+        else if (!strcmp(name, "fg")) handle_fg(cmd->args);
+        else if (!strcmp(name, "bg")) handle_bg(cmd->args);
+        else if (!strcmp(name, "ping")) handle_ping(cmd->args);
+        else if (!strcmp(name, "log")) handle_log(argc, cmd->args);
+        else if (!strcmp(name, "reveal")) handle_reveal(cmd->args);
+        else handle_activities(cmd->args);
+    }
+    if (output >= 0 && fflush(stdout) == EOF) {
+        perror("flush redirected output");
+        clearerr(stdout);
+    }
+    int input_result = restore_fd(input, STDIN_FILENO);
+    int output_result = restore_fd(output, STDOUT_FILENO);
+    if (input_result < 0 || output_result < 0) {
+        fprintf(stderr, "Unable to restore shell standard streams\n");
+        kill_all_jobs();
+        exit(EXIT_FAILURE);
+    }
+    return 1;
+
+backup_error:
+    perror("save standard descriptor");
+    if (input >= 0) close(input);
+    return 1;
+}
+
+static int append_path(char ***paths, size_t *count, char *path) {
+    char **next = realloc(*paths, (*count + 1) * sizeof(*next));
+    if (!next) return -1;
+    *paths = next;
+    next[(*count)++] = path;
+    return 0;
+}
+
+static void process_command_group(const char *group, int background) {
+    Command commands[MAX_STAGES] = {0};
+    int stages = 1, argc = 0, first_argc = 0;
+    char *storage = malloc(strlen(group) + 1);
+    if (!storage) {
+        perror("command storage");
+        return;
+    }
+    char *out = storage;
+    const char *cursor = group;
+    const char *start;
+    TokenType token;
+    while ((token = next_token(&cursor, &start)) != TOKEN_END) {
+        if (token == TOKEN_PIPE) {
+            if (stages == MAX_STAGES) {
+                printf("Too many pipeline stages!\n");
+                goto cleanup;
+            }
+            if (stages == 1) first_argc = argc;
+            stages++;
+            argc = 0;
+            continue;
+        }
+        Command *cmd = &commands[stages - 1];
+        TokenType op = token;
+        if (op != TOKEN_NAME) token = next_token(&cursor, &start);
+        if (token != TOKEN_NAME) goto cleanup; // The full line was already validated.
+        if (op == TOKEN_NAME && argc == MAX_ARGS - 1) continue;
+        size_t len = (size_t)(cursor - start);
+        memcpy(out, start, len);
+        out[len] = '\0';
+        if (op == TOKEN_NAME) {
+            cmd->args[argc++] = out;
+        } else if (op == TOKEN_IN) {
+            if (append_path(&cmd->input_files, &cmd->num_input_files, out) < 0) goto alloc_error;
+        } else {
+            if (append_path(&cmd->output_files, &cmd->num_output_files, out) < 0) goto alloc_error;
+            cmd->append_mode = op == TOKEN_APPEND;
+        }
+        out += len + 1;
+    }
+    if (commands[0].args[0] && !run_builtin(&commands[0], stages == 1 ? argc : first_argc))
+        execute_pipeline(commands, stages, background, group);
+    goto cleanup;
+
+alloc_error:
+    perror("redirection storage");
+cleanup:
+    for (int i = 0; i < stages; i++) {
+        free(commands[i].input_files);
+        free(commands[i].output_files);
+    }
+    free(storage);
+}
 
 void process_line(char *line, int is_from_history) {
     if (!is_from_history) add_to_history(line);
@@ -35,151 +140,19 @@ void process_line(char *line, int is_from_history) {
         printf("Invalid Syntax!\n");
         return;
     }
-    char *line_copy = strdup(line);
-    char *cursor = line_copy;
+    // The input line belongs to the loop (or to history replay) and is mutable.
+    char *cursor = line;
     while (*cursor) {
         char *end = strpbrk(cursor, ";&");
-        int background = 0;
-        if (end) {
-            if (*end == '&') background = 1;
-            *end = '\0';
-        }
+        int background = end && *end == '&';
+        if (end) *end = '\0';
         process_command_group(cursor, background);
-        if (end) cursor = end + 1;
-        else break;
+        if (!end) break;
+        cursor = end + 1;
     }
-    free(line_copy);
 }
 
-void process_command_group(char *group, int background) {
-    char *group_copy = strdup(group);
-    Command commands[MAX_ARGS];
-    int num_commands = 0;
-    char *cmd_str;
-    char *saveptr1;
-
-    for (cmd_str = strtok_r(group_copy, "|", &saveptr1); cmd_str != NULL;
-         cmd_str = strtok_r(NULL, "|", &saveptr1)) {
-        Command *cmd = &commands[num_commands];
-        cmd->input_files = NULL;
-        cmd->output_files = NULL;
-        cmd->num_input_files = 0;
-        cmd->num_output_files = 0;
-        cmd->append_mode = 0;
-        int argc = 0;
-        char *token;
-        char *saveptr2;
-        for (token = strtok_r(cmd_str, " \t\n\r", &saveptr2); token != NULL;
-             token = strtok_r(NULL, " \t\n\r", &saveptr2)) {
-            if (strcmp(token, "<") == 0) {
-                token = strtok_r(NULL, " \t\n\r", &saveptr2);
-                if (token) {
-                    cmd->num_input_files++;
-                    cmd->input_files = realloc(cmd->input_files, cmd->num_input_files * sizeof(char *));
-                    cmd->input_files[cmd->num_input_files - 1] = token;
-                }
-            } else if (strcmp(token, ">") == 0) {
-                token = strtok_r(NULL, " \t\n\r", &saveptr2);
-                if (token) {
-                    cmd->num_output_files++;
-                    cmd->output_files = realloc(cmd->output_files, cmd->num_output_files * sizeof(char *));
-                    cmd->output_files[cmd->num_output_files - 1] = token;
-                    cmd->append_mode = 0;
-                }
-            } else if (strcmp(token, ">>") == 0) {
-                token = strtok_r(NULL, " \t\n\r", &saveptr2);
-                if (token) {
-                    cmd->num_output_files++;
-                    cmd->output_files = realloc(cmd->output_files, cmd->num_output_files * sizeof(char *));
-                    cmd->output_files[cmd->num_output_files - 1] = token;
-                    cmd->append_mode = 1;
-                }
-            } else {
-                if (argc < MAX_ARGS - 1) cmd->args[argc++] = token;
-            }
-        }
-        cmd->args[argc] = NULL;
-        if (argc > 0) num_commands++;
-    }
-
-    if (num_commands > 0) {
-        if (!background) {
-            free(fg_cmd);
-            fg_cmd = strdup(group);
-        }
-
-        int argc = 0;
-        for (argc = 0; commands[0].args[argc] != NULL; argc++);
-
-        char *cmd_name = commands[0].args[0];
-        if (strcmp(cmd_name, "hop") == 0 || strcmp(cmd_name, "fg") == 0 ||
-            strcmp(cmd_name, "bg") == 0 || strcmp(cmd_name, "ping") == 0 ||
-            strcmp(cmd_name, "log") == 0 || strcmp(cmd_name, "reveal") == 0 ||
-            strcmp(cmd_name, "activities") == 0) {
-            
-            int stdin_backup = dup(STDIN_FILENO);
-            int stdout_backup = dup(STDOUT_FILENO);
-
-            if (commands[0].num_input_files > 0) {
-                char *last_input_file = commands[0].input_files[commands[0].num_input_files - 1];
-                int in_fd = open(last_input_file, O_RDONLY);
-                if (in_fd < 0) {
-                    printf("No such file or directory\n");
-                    goto cleanup_and_restore;
-                }
-                dup2(in_fd, STDIN_FILENO);
-                close(in_fd);
-            }
-
-            if (commands[0].num_output_files > 0) {
-                 for (int i = 0; i < commands[0].num_output_files - 1; i++) {
-                    int out_fd = open(commands[0].output_files[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                    if (out_fd < 0) {
-                        printf("Unable to create file for writing\n");
-                        goto cleanup_and_restore;
-                    }
-                    close(out_fd);
-                }
-                char *last_output_file = commands[0].output_files[commands[0].num_output_files - 1];
-                int out_fd;
-                int flags = O_WRONLY | O_CREAT;
-                flags |= (commands[0].append_mode) ? O_APPEND : O_TRUNC;
-                out_fd = open(last_output_file, flags, 0644);
-                if (out_fd < 0) {
-                    printf("Unable to create file for writing\n");
-                    goto cleanup_and_restore;
-                }
-                dup2(out_fd, STDOUT_FILENO);
-                close(out_fd);
-            }
-            
-            if (strcmp(cmd_name, "hop") == 0) handle_hop(commands[0].args);
-            else if (strcmp(cmd_name, "fg") == 0) handle_fg(commands[0].args);
-            else if (strcmp(cmd_name, "bg") == 0) handle_bg(commands[0].args);
-            else if (strcmp(cmd_name, "ping") == 0) handle_ping(commands[0].args);
-            else if (strcmp(cmd_name, "log") == 0) handle_log(argc, commands[0].args);
-            else if (strcmp(cmd_name, "reveal") == 0) handle_reveal(commands[0].args);
-            else if (strcmp(cmd_name, "activities") == 0) handle_activities(commands[0].args);
-
-        cleanup_and_restore:
-            dup2(stdin_backup, STDIN_FILENO);
-            dup2(stdout_backup, STDOUT_FILENO);
-            close(stdin_backup);
-            close(stdout_backup);
-
-        } else {
-            execute_pipeline(commands, num_commands, background, group);
-        }
-    }
-
-    for (int i = 0; i < num_commands; i++) {
-        free(commands[i].input_files);
-        free(commands[i].output_files);
-    }
-    free(group_copy);
-}
-
-void shell_loop() {
+static void shell_loop(void) {
     char *line = NULL;
     size_t len = 0;
     while (1) {
@@ -195,16 +168,24 @@ void shell_loop() {
     free(line);
 }
 
-int main() {
-    signal(SIGINT, sigint_handler);
-    signal(SIGTSTP, sigtstp_handler);
-    signal(SIGTTIN, SIG_IGN);
-    signal(SIGTTOU, SIG_IGN);
-    
-    setpgid(0, 0);
-    tcsetpgrp(STDIN_FILENO, getpgrp());
-
+int main(void) {
+    struct sigaction action = { .sa_handler = forward_signal, .sa_flags = SA_RESTART };
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) < 0 || sigaction(SIGTSTP, &action, NULL) < 0 ||
+        signal(SIGTTIN, SIG_IGN) == SIG_ERR || signal(SIGTTOU, SIG_IGN) == SIG_ERR) {
+        perror("shell signal setup");
+        return EXIT_FAILURE;
+    }
+    if (fcntl(STDIN_FILENO, F_GETFD) < 0 || fcntl(STDOUT_FILENO, F_GETFD) < 0) {
+        perror("shell standard streams");
+        return EXIT_FAILURE;
+    }
+    if (init_job_terminal() < 0) return EXIT_FAILURE;
     shell_home_dir = getcwd(NULL, 0);
+    if (!shell_home_dir) {
+        perror("getcwd");
+        return EXIT_FAILURE;
+    }
     load_history();
     shell_loop();
     save_history();
@@ -212,4 +193,3 @@ int main() {
     free(shell_home_dir);
     return 0;
 }
-// LLM Generated Code Ends

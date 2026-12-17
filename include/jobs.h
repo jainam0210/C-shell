@@ -1,67 +1,40 @@
-//LLM Generated Code Starts
 #ifndef JOBS_H
 #define JOBS_H
 
+#include <signal.h>
 #include <sys/types.h>
+#include "executor.h"
 
-// Represents the state of a background job.
-typedef enum {
-    BG_RUNNING,
-    BG_STOPPED
-} JobState;
+typedef enum { CHILD_RUNNING, CHILD_STOPPED, CHILD_DONE } ChildState;
 
-// Represents a single job in the job list.
+typedef struct {
+    pid_t pid;
+    ChildState state;
+} JobChild;
+
 typedef struct {
     pid_t pgid;
     char *full_cmd;
-    JobState state;
-    int jid; // 1-based job ID
+    JobChild children[MAX_STAGES];
+    int count;
+    int live;
+    int running;
+    int signaled;
+    int jid;
 } Job;
 
+extern volatile sig_atomic_t fg_pgid;
 
-/**
- * @brief Adds a new background job to the job list.
- * @param pgid The process group ID of the job.
- * @param full_cmd The original, full command line of the job.
- * @param state The initial state of the job (Running or Stopped).
- * @return The 1-based job number, or -1 on failure.
- */
-int add_job(pid_t pgid, const char *full_cmd, JobState state);
-
-/**
- * @brief Checks for any completed background jobs and prints their status.
- */
-void reap_background_jobs();
-
-/**
- * @brief Prints the list of all currently active (running or stopped) jobs.
- */
-void print_activities();
-
-/**
- * @brief Kills all running or stopped jobs. Used for shell exit.
- */
-void kill_all_jobs();
-
-/**
- * @brief Finds a job by its job ID (jid).
- * @param jid The 1-based job ID to find. If -1, finds the most recent job.
- * @return A pointer to the job if found, otherwise NULL.
- */
+int init_job_terminal(void);
+int give_terminal_to(pid_t pgid);
+int add_job(const Job *job, const char *command, int background);
+void wait_foreground_job(Job *job);
+void terminate_job(Job *job);
+void reap_background_jobs(void);
+void print_activities(void);
+void kill_all_jobs(void);
 Job *find_job_by_jid(int jid);
-
-/**
- * @brief Brings a job to the foreground.
- * @param job A pointer to the job to bring to the foreground.
- */
 void bring_job_to_foreground(Job *job);
-
-/**
- * @brief Resumes a stopped job in the background.
- * @param job A pointer to the job to resume.
- */
 void put_job_in_background(Job *job);
 
-
-#endif 
-//LLM Generated Code Ends
+#endif

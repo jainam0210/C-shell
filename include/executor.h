@@ -1,15 +1,17 @@
-// LLM Generated Code Starts
 #ifndef EXECUTOR_H
 #define EXECUTOR_H
 
+#include <stddef.h>
+
 #define MAX_ARGS 128
+#define MAX_STAGES 128
 
 typedef struct {
     char *args[MAX_ARGS];
     char **input_files;
-    int num_input_files;
+    size_t num_input_files;
     char **output_files;
-    int num_output_files;
+    size_t num_output_files;
     int append_mode;
 } Command;
 
@@ -21,7 +23,8 @@ typedef struct {
  * @param background A flag indicating whether to run the pipeline in the background.
  * @param full_cmd_str The original full command string for job control.
  */
-void execute_pipeline(Command *commands, int num_commands, int background, char *full_cmd_str);
+void execute_pipeline(Command *commands, int num_commands, int background, const char *full_cmd_str);
+
+int apply_redirections(const Command *cmd, int check_all_inputs);
 
 #endif // EXECUTOR_H
-// LLM Generated Code Ends

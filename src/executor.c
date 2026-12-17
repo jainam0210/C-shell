@@ -1,136 +1,161 @@
-// LLM Generated Code Starts
 #include "executor.h"
 #include "jobs.h"
-#include "intrinsics.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
-#include <signal.h>
 
-pid_t fg_pgid = 0;
-extern char *fg_cmd;
-
-static void run_command(Command *cmd) {
-    // --- Input Redirection ---
-    for (int i = 0; i < cmd->num_input_files; i++) {
-        int in_fd = open(cmd->input_files[i], O_RDONLY);
-        if (in_fd < 0) {
-            printf("No such file or directory\n");
-            exit(EXIT_FAILURE);
-        }
-        close(in_fd);
+static int redirect_fd(int fd, int target) {
+    if (fd == target) return 0;
+    int result = dup2(fd, target);
+    int saved_errno = errno;
+    close(fd);
+    if (result < 0) {
+        errno = saved_errno;
+        perror("dup2");
     }
-    if (cmd->num_input_files > 0) {
-        char *last_input_file = cmd->input_files[cmd->num_input_files - 1];
-        int in_fd = open(last_input_file, O_RDONLY);
-        if (in_fd < 0) {
-            printf("No such file or directory\n");
-            exit(EXIT_FAILURE);
-        }
-        dup2(in_fd, STDIN_FILENO);
-        close(in_fd);
-    }
-    
-    // --- Output Redirection ---
-    for (int i = 0; i < cmd->num_output_files - 1; i++) {
-        int out_fd = open(cmd->output_files[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (out_fd < 0) {
-            printf("Unable to create file for writing\n");
-            exit(EXIT_FAILURE);
-        }
-        close(out_fd);
-    }
+    return result;
+}
 
-    if (cmd->num_output_files > 0) {
-        char *last_output_file = cmd->output_files[cmd->num_output_files - 1];
-        int out_fd;
-        int flags = O_WRONLY | O_CREAT;
-        flags |= (cmd->append_mode) ? O_APPEND : O_TRUNC;
-        out_fd = open(last_output_file, flags, 0644);
-        if (out_fd < 0) {
-            printf("Unable to create file for writing\n");
-            exit(EXIT_FAILURE);
+int apply_redirections(const Command *cmd, int check_all_inputs) {
+    size_t start = check_all_inputs || !cmd->num_input_files ? 0 : cmd->num_input_files - 1;
+    for (size_t i = start; i < cmd->num_input_files; i++) {
+        int fd = open(cmd->input_files[i], O_RDONLY);
+        if (fd < 0) {
+            dprintf(STDOUT_FILENO, "No such file or directory\n");
+            return -1;
         }
-        dup2(out_fd, STDOUT_FILENO);
-        close(out_fd);
+        if (i + 1 == cmd->num_input_files) {
+            if (redirect_fd(fd, STDIN_FILENO) < 0) return -1;
+        } else close(fd);
     }
+    for (size_t i = 0; i < cmd->num_output_files; i++) {
+        int last = i + 1 == cmd->num_output_files;
+        int flags = O_WRONLY | O_CREAT | (last && cmd->append_mode ? O_APPEND : O_TRUNC);
+        int fd = open(cmd->output_files[i], flags, 0644);
+        if (fd < 0) {
+            dprintf(STDOUT_FILENO, "Unable to create file for writing\n");
+            return -1;
+        }
+        if (last) {
+            if (redirect_fd(fd, STDOUT_FILENO) < 0) return -1;
+        } else close(fd);
+    }
+    return 0;
+}
 
-
-    if (execvp(cmd->args[0], cmd->args) == -1) {
-        printf("Command not found!\n");
-        exit(EXIT_FAILURE);
+static void close_pipes(int pipes[][2], int count) {
+    for (int i = 0; i < count; i++) {
+        close(pipes[i][0]);
+        close(pipes[i][1]);
     }
 }
 
-void execute_pipeline(Command *commands, int num_commands, int background, char *full_cmd_str) {
-    if (num_commands <= 0) return;
-
-    int num_pipes = num_commands - 1;
-    int pipe_fds[num_pipes][2];
-    pid_t pids[num_commands];
-    pid_t pgid = 0;
-
-    for (int i = 0; i < num_pipes; i++) {
-        if (pipe(pipe_fds[i]) < 0) {
+void execute_pipeline(Command *commands, int num_commands, int background, const char *full_cmd_str) {
+    int pipes[MAX_STAGES - 1][2], gate[2];
+    int opened = 0;
+    Job job = {0};
+    if (fflush(stdout) == EOF) {
+        perror("flush before fork");
+        clearerr(stdout);
+        return;
+    }
+    // Hold children until process groups and the foreground terminal are set.
+    if (pipe(gate) < 0) {
+        perror("launch pipe");
+        return;
+    }
+    for (; opened < num_commands - 1; opened++) {
+        if (pipe(pipes[opened]) < 0) {
             perror("pipe failed");
-            return;
+            goto failure;
         }
     }
-
+    sigset_t blocked, previous;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGINT);
+    sigaddset(&blocked, SIGTSTP);
+    if (sigprocmask(SIG_BLOCK, &blocked, &previous) < 0) {
+        perror("block launch signals");
+        goto failure;
+    }
     for (int i = 0; i < num_commands; i++) {
-        pids[i] = fork();
-        if (pids[i] < 0) {
+        pid_t pid = fork();
+        if (pid < 0) {
             perror("fork failed");
-            return;
+            goto blocked_failure;
         }
-        if (pids[i] == 0) { // Child
-            pgid = (i == 0) ? getpid() : pgid;
-            setpgid(0, pgid);
-            if (!background) {
-                tcsetpgrp(STDIN_FILENO, pgid);
+        if (pid == 0) {
+            close(gate[1]);
+            if (setpgid(0, job.pgid) < 0 ||
+                signal(SIGINT, SIG_DFL) == SIG_ERR || signal(SIGTSTP, SIG_DFL) == SIG_ERR ||
+                signal(SIGTTIN, SIG_DFL) == SIG_ERR || signal(SIGTTOU, SIG_DFL) == SIG_ERR ||
+                sigprocmask(SIG_SETMASK, &previous, NULL) < 0) {
+                perror("child process setup");
+                _exit(EXIT_FAILURE);
             }
-            signal(SIGINT, SIG_DFL);
-            signal(SIGTSTP, SIG_DFL);
-
-            if (i > 0) dup2(pipe_fds[i - 1][0], STDIN_FILENO);
-            if (i < num_commands - 1) dup2(pipe_fds[i][1], STDOUT_FILENO);
-            for (int j = 0; j < num_pipes; j++) {
-                close(pipe_fds[j][0]);
-                close(pipe_fds[j][1]);
+            char byte;
+            ssize_t result;
+            do { result = read(gate[0], &byte, 1); } while (result < 0 && errno == EINTR);
+            close(gate[0]);
+            if (result != 0) {
+                perror("launch pipe read");
+                _exit(EXIT_FAILURE);
             }
-            run_command(&commands[i]);
+            if ((i > 0 && dup2(pipes[i - 1][0], STDIN_FILENO) < 0) ||
+                (i + 1 < num_commands && dup2(pipes[i][1], STDOUT_FILENO) < 0)) {
+                perror("pipeline dup2");
+                _exit(EXIT_FAILURE);
+            }
+            close_pipes(pipes, opened);
+            if (apply_redirections(&commands[i], 1) < 0) _exit(EXIT_FAILURE);
+            execvp(commands[i].args[0], commands[i].args);
+            dprintf(STDOUT_FILENO, "Command not found!\n");
+            _exit(EXIT_FAILURE);
         }
-        if (i == 0) pgid = pids[0];
-        setpgid(pids[i], pgid);
-    }
-
-    for (int i = 0; i < num_pipes; i++) {
-        close(pipe_fds[i][0]);
-        close(pipe_fds[i][1]);
+        if (i == 0) job.pgid = pid;
+        job.children[job.count++] = (JobChild){pid, CHILD_RUNNING};
+        job.live++;
+        job.running++;
+        if (setpgid(pid, job.pgid) < 0) {
+            perror("parent setpgid");
+            goto blocked_failure;
+        }
     }
 
     if (background) {
-        char cmd_with_ampersand[4096];
-        snprintf(cmd_with_ampersand, sizeof(cmd_with_ampersand), "%s&", full_cmd_str);
-        int job_num = add_job(pgid, cmd_with_ampersand, BG_RUNNING);
-        if (job_num != -1) printf("[%d] %d\n", job_num, pgid);
+        int jid = add_job(&job, full_cmd_str, 1);
+        if (jid < 0) goto blocked_failure;
+        printf("[%d] %d\n", jid, job.pgid);
     } else {
-        fg_pgid = pgid;
-        int status;
-        for (int i = 0; i < num_commands; i++) {
-            waitpid(pids[i], &status, WUNTRACED);
+        fg_pgid = job.pgid;
+        if (give_terminal_to(job.pgid) < 0) {
+            fg_pgid = 0;
+            goto blocked_failure;
         }
-
-        if (WIFSTOPPED(status)) {
-            int jid = add_job(pgid, fg_cmd, BG_STOPPED);
-            printf("\n[%d] Stopped %s\n", jid, fg_cmd);
-        }
-
-        tcsetpgrp(STDIN_FILENO, getpgrp());
-        fg_pgid = 0;
     }
+
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+    close_pipes(pipes, opened);
+    close(gate[0]);
+    close(gate[1]);
+    if (!background) {
+        wait_foreground_job(&job);
+        if (job.live) {
+            int jid = add_job(&job, full_cmd_str, 0);
+            if (jid < 0) terminate_job(&job);
+            else printf("\n[%d] Stopped %s\n", jid, full_cmd_str);
+        }
+    }
+    return;
+
+blocked_failure:
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+failure:
+    close_pipes(pipes, opened);
+    close(gate[0]);
+    // Terminate partially launched children before releasing the gate.
+    terminate_job(&job);
+    close(gate[1]);
 }
-// LLM Generated Code Ends

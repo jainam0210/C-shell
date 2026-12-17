@@ -1,27 +1,14 @@
-// LLM Generated Code Starts
 #include "parser.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-typedef enum {
-    TOKEN_NAME,     // e.g., "ls", "-l", "file.txt"
-    TOKEN_PIPE,     // |
-    TOKEN_BG,       // &
-    TOKEN_SEQ,      // ;
-    TOKEN_IN,       // <
-    TOKEN_OUT,      // >
-    TOKEN_APPEND,   // >>
-    TOKEN_INVALID,  // An unrecognized character
-    TOKEN_END       // End of the input string
-} TokenType;
-
 typedef struct {
     TokenType type;
 } Token;
 
 typedef struct {
-    char *cursor; // Current position in the input string
+    const char *cursor; // Current position in the input string
     Token current_token;
 } Parser;
 
@@ -38,45 +25,34 @@ static int is_valid_name_char(char c) {
 }
 
 // Moves the parser's cursor past any whitespace.
-static void skip_whitespace(Parser *p) {
-    while (*p->cursor && isspace((unsigned char)*p->cursor)) {
-        p->cursor++;
+TokenType next_token(const char **cursor, const char **start) {
+    const char *p = *cursor;
+    while (isspace((unsigned char)*p)) p++;
+    *start = p;
+    if (!*p) {
+        *cursor = p;
+        return TOKEN_END;
+    }
+    *cursor = p + 1;
+    switch (*p) {
+        case '|': return TOKEN_PIPE;
+        case '&': return TOKEN_BG;
+        case ';': return TOKEN_SEQ;
+        case '<': return TOKEN_IN;
+        case '>':
+            if (p[1] != '>') return TOKEN_OUT;
+            *cursor = p + 2;
+            return TOKEN_APPEND;
+        default:
+            do { p++; } while (*p && !isspace((unsigned char)*p) && is_valid_name_char(*p));
+            *cursor = p;
+            return TOKEN_NAME;
     }
 }
 
-// The core tokenizer. It reads from the cursor and updates the parser's current_token.
 static void get_next_token(Parser *p) {
-    skip_whitespace(p);
-    char *start = p->cursor;
-
-    if (*start == '\0') {
-        p->current_token.type = TOKEN_END;
-        return;
-    }
-    if (strncmp(start, ">>", 2) == 0) {
-        p->cursor += 2;
-        p->current_token.type = TOKEN_APPEND;
-        return;
-    }
-    char c = *start;
-    if (c == '|' || c == '&' || c == ';' || c == '<' || c == '>') {
-        p->cursor++;
-        p->current_token.type = (c == '|') ? TOKEN_PIPE :
-                                (c == '&') ? TOKEN_BG :
-                                (c == ';') ? TOKEN_SEQ :
-                                (c == '<') ? TOKEN_IN : TOKEN_OUT;
-        return;
-    }
-    if (is_valid_name_char(c)) {
-        while (*p->cursor && !isspace((unsigned char)*p->cursor) && is_valid_name_char(*p->cursor)) {
-            p->cursor++;
-        }
-        p->current_token.type = TOKEN_NAME;
-        return;
-    }
-
-    // If none of the above, it's an invalid token.
-    p->current_token.type = TOKEN_INVALID;
+    const char *start;
+    p->current_token.type = next_token(&p->cursor, &start);
 }
 
 // --- Recursive Descent Parser ---
@@ -150,4 +126,3 @@ int is_valid_command(char *input) {
     // If not, there was trailing invalid syntax.
     return p.current_token.type == TOKEN_END;
 }
-// LLM Generated Code Ends

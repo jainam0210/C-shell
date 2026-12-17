@@ -1,6 +1,19 @@
-//LLM Generated Code Starts
 #ifndef PARSER_H
 #define PARSER_H
+
+typedef enum {
+    TOKEN_NAME,     // e.g., "ls", "-l", "file.txt"
+    TOKEN_PIPE,     // |
+    TOKEN_BG,       // &
+    TOKEN_SEQ,      // ;
+    TOKEN_IN,       // <
+    TOKEN_OUT,      // >
+    TOKEN_APPEND,   // >>
+    TOKEN_END       // End of the input string
+} TokenType;
+
+/* Return the token and its start, leaving cursor just after the token. */
+TokenType next_token(const char **cursor, const char **start);
 
 /**
  * @brief Validates if the given input command conforms to the shell's grammar.
@@ -15,4 +28,3 @@
 int is_valid_command(char *input);
 
 #endif 
-//LLM Generated Code Ends
