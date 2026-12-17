@@ -1,4 +1,3 @@
-// LLM Generated Code Starts
 #include "prompt.h"
 #include <stdio.h>
 #include <stdlib.h> // For malloc, free
@@ -70,4 +69,3 @@ cleanup:
     free(cwd);
     free(display_path);
 }
-// LLM Generated Code Ends

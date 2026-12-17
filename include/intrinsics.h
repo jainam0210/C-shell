@@ -1,4 +1,3 @@
-//LLM Generated Code Starts
 #ifndef INTRINSICS_H
 #define INTRINSICS_H
 
@@ -16,4 +15,3 @@ void save_history();
 void clear_history_memory();
 
 #endif 
-//LLM Generated Code Ends

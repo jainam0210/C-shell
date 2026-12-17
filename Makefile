@@ -1,4 +1,3 @@
-# LLM Generated Code Begins
 # Makefile for the custom C shell
 
 # Compiler and flags as specified in the project requirements
@@ -41,4 +40,3 @@ clean:
 
 # Phony targets to prevent conflicts with file names
 .PHONY: all clean
-# LLM Generated Code Ends

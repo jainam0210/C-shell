@@ -1,4 +1,3 @@
-//LLM Generated Code Starts
 #ifndef SHELL_H
 #define SHELL_H
 
@@ -15,4 +14,3 @@
 void process_line(char *line, int is_from_history);
 
 #endif 
-//LLM Generated Code Ends
